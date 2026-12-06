@@ -193,3 +193,17 @@ def test_retried_stream_batch_overwrites_instead_of_duplicating(aws):
     first = handlers.stream_to_raw(ev, s3=s3)["written"]
     second = handlers.stream_to_raw(ev, s3=s3)["written"]
     assert first == second and len(storage.list_keys(s3, "raw", "raw/")) == 1
+
+
+def test_id_check_catches_wrong_ids_when_counts_match(aws):
+    s3, _ = aws
+    key = put_raw(s3, "ids", generator.generate(START, 5, seed=3))
+    handlers.ingest({"keys": [key]}, s3=s3)
+    ids = sorted(r["event_id"] for r in curated_rows(s3))
+    assert handlers.check({"expected_ids": ids}, s3=s3)["ok"]
+    wrong = ids[:-1] + ["not-a-real-id"]  # same count, one wrong ID
+    report = handlers.check({"expected_ids": wrong}, s3=s3)
+    assert not report["ok"]
+    # expected the fake ID (not found), but the real last ID showed up instead
+    assert report["id_check"]["missing_ids"] == ["not-a-real-id"]
+    assert report["id_check"]["unexpected_ids"] == [ids[-1]]

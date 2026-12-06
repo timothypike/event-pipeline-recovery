@@ -3,7 +3,8 @@
 ingest   S3 event (via SQS) or {"keys": [...]} from the backfill state machine -> curated Parquet + manifest
 replay   drains the dead-letter queue: snapshot-copies each failed raw object and sends it back through ingest
 list_raw lists raw keys for a date range (backfill helper for Step Functions)
-check    destination check: every raw object has a manifest, and every manifest balances
+check    destination check: every raw object has a manifest, and every manifest balances.
+         With {"expected_ids": [...]} it also compares exact event IDs (missing, unexpected, extra copies)
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import ClientError
 
-from . import quality, storage, transform
+from . import id_check, quality, storage, transform
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -172,5 +173,12 @@ def check(event=None, context=None, s3=None):
               "unbalanced": unbalanced, "quarantined": [m["source_key"] for m in manifests.values() if m["status"] == "quarantined"],
               "totals": totals, "lost_events": sum(gap.values()),
               "ok": not unprocessed and not unbalanced}
+    expected = (event or {}).get("expected_ids")
+    if expected is not None:
+        # Equal counts can hide a wrong row, so compare the IDs themselves.
+        actual = [r["event_id"] for k in storage.list_keys(s3, CURATED, "events/")
+                  for r in storage.from_parquet(s3.get_object(Bucket=CURATED, Key=k)["Body"].read())]
+        report["id_check"] = id_check.compare_ids(expected, actual)
+        report["ok"] = report["ok"] and report["id_check"]["status"] == "verified"
     log.info("destination check: %s", json.dumps({k: report[k] for k in ("raw_objects", "manifests", "ok")}))
     return report
