@@ -200,10 +200,53 @@ def test_id_check_catches_wrong_ids_when_counts_match(aws):
     key = put_raw(s3, "ids", generator.generate(START, 5, seed=3))
     handlers.ingest({"keys": [key]}, s3=s3)
     ids = sorted(r["event_id"] for r in curated_rows(s3))
-    assert handlers.check({"expected_ids": ids}, s3=s3)["ok"]
+    assert handlers.check({"source_key": key, "expected_ids": ids}, s3=s3)["ok"]
     wrong = ids[:-1] + ["not-a-real-id"]  # same count, one wrong ID
-    report = handlers.check({"expected_ids": wrong}, s3=s3)
+    report = handlers.check({"source_key": key, "expected_ids": wrong}, s3=s3)
     assert not report["ok"]
     # expected the fake ID (not found), but the real last ID showed up instead
     assert report["id_check"]["missing_ids"] == ["not-a-real-id"]
     assert report["id_check"]["unexpected_ids"] == [ids[-1]]
+
+
+def test_id_check_covers_one_batch_and_ignores_other_batches(aws):
+    s3, _ = aws
+    mine = put_raw(s3, "mine", generator.generate(START, 5, seed=11))
+    other = put_raw(s3, "other", generator.generate(START, 5, seed=12))
+    handlers.ingest({"keys": [mine]}, s3=s3)
+    my_ids = sorted(r["event_id"] for r in curated_rows(s3))
+    handlers.ingest({"keys": [other]}, s3=s3)
+    report = handlers.check({"source_key": mine, "expected_ids": my_ids}, s3=s3)
+    assert report["id_check"]["status"] == "verified"  # the other batch's events are not "unexpected"
+    assert report["id_check"]["batch_id"] == storage.batch_id(mine)
+
+
+def test_id_check_needs_a_source_key(aws):
+    s3, _ = aws
+    with pytest.raises(ValueError):
+        handlers.check({"expected_ids": ["A"]}, s3=s3)
+
+
+def test_id_check_flags_a_stale_file_left_in_another_partition(aws):
+    s3, _ = aws
+    key = put_raw(s3, "stale", generator.generate(START, 5, seed=13))
+    handlers.ingest({"keys": [key]}, s3=s3)
+    rows = curated_rows(s3)
+    ids = sorted(r["event_id"] for r in rows)
+    old = dict(rows[0], event_id="old-version-row")  # left behind by an earlier version of this batch
+    stale_key = storage.curated_key("2026-10-30", storage.batch_id(key))
+    s3.put_object(Bucket="curated", Key=stale_key, Body=storage.to_parquet([old]))
+    report = handlers.check({"source_key": key, "expected_ids": ids}, s3=s3)
+    assert not report["ok"]
+    assert report["id_check"]["unexpected_ids"] == ["old-version-row"]
+    assert stale_key in report["id_check"]["files"]
+
+
+def test_id_check_lists_at_most_100_ids_but_counts_all(aws):
+    s3, _ = aws
+    key = put_raw(s3, "many", generator.generate(START, 5, seed=14))
+    handlers.ingest({"keys": [key]}, s3=s3)
+    expected = [f"missing-{i:03d}" for i in range(150)]
+    r = handlers.check({"source_key": key, "expected_ids": expected}, s3=s3)["id_check"]
+    assert r["missing_ids_count"] == 150 and len(r["missing_ids"]) == 100
+    assert r["unexpected_ids_count"] == len(curated_rows(s3))
