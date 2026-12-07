@@ -109,6 +109,22 @@ job runs about 80 seconds on 2 workers. The KMS key is about $1/month while the 
 - **`__force_failure__` demo hook.** A raw file containing this line fails ingest on purpose, so the DLQ path can be
   shown on demand. Replay strips it. A real pipeline would not have it.
 
+## Known limits
+
+This is a demo stack, not a production install.
+
+- **The alarm only changes state.** `dlq-not-empty` has no alarm action, so it notifies nobody. You see it in the
+  CloudWatch console. SQS publishes the metric about once a minute, so a DLQ drained faster than that may never trip it.
+  In the archived run the alarm fired in the first live run and did not fire in the recorded run.
+- **A missing source stays in the DLQ.** If the raw file behind a DLQ message is gone, `replay` reports it in
+  `missing_source` and leaves the message in the queue. Someone has to restore the file or delete the message by hand.
+- **The destination check compares manifests and counts.** It does not prove every record matches. The archived run
+  shows matching row counts, not a key-by-key match.
+- **Corrected files can leave stale output.** If a corrected input moves events to other dates, the old per-batch
+  Parquet files for those dates are not cleaned up.
+- **Large backfills.** `list_raw` returns every key in one Step Functions payload, which has a 256 KiB limit.
+- **Teardown deletes data.** Buckets use `force_destroy = true`, so `terraform destroy` removes their contents.
+
 ## Layout
 
 ```
