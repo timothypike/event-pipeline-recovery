@@ -3,7 +3,8 @@
 ingest   S3 event (via SQS) or {"keys": [...]} from the backfill state machine -> curated Parquet + manifest
 replay   drains the dead-letter queue: snapshot-copies each failed raw object and sends it back through ingest
 list_raw lists raw keys for a date range (backfill helper for Step Functions)
-check    destination check: every raw object has a manifest, and every manifest balances
+check    destination check: every raw object has a manifest, and every manifest balances.
+         With {"source_key": ..., "expected_ids": [...]} it also compares exact event IDs for that one batch
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import ClientError
 
-from . import quality, storage, transform
+from . import id_check, quality, storage, transform
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -172,5 +173,32 @@ def check(event=None, context=None, s3=None):
               "unbalanced": unbalanced, "quarantined": [m["source_key"] for m in manifests.values() if m["status"] == "quarantined"],
               "totals": totals, "lost_events": sum(gap.values()),
               "ok": not unprocessed and not unbalanced}
+    expected = (event or {}).get("expected_ids")
+    if expected is not None:
+        report["id_check"] = _check_batch_ids(s3, event.get("source_key"), expected)
+        report["ok"] = report["ok"] and report["id_check"]["status"] == "verified"
     log.info("destination check: %s", json.dumps({k: report[k] for k in ("raw_objects", "manifests", "ok")}))
     return report
+
+
+MAX_LISTED_IDS = 100  # keep the report small; the counts below are always exact
+
+
+def _check_batch_ids(s3, source_key, expected):
+    """Compare expected event IDs with every curated file this batch has, in any event_date partition.
+
+    Reading all of the batch's files, not only the dates in its manifest, means a stale file left behind
+    by an earlier version of the batch shows up as unexpected IDs instead of being missed.
+    """
+    if not source_key:
+        raise ValueError("expected_ids needs a source_key: the ID check covers one batch")
+    bid = storage.batch_id(source_key)
+    files = [k for k in storage.list_keys(s3, CURATED, "events/") if k.endswith(f"/batch={bid}.parquet")]
+    actual = [r["event_id"] for k in files
+              for r in storage.from_parquet(s3.get_object(Bucket=CURATED, Key=k)["Body"].read())]
+    result = id_check.compare_ids(expected, actual)
+    result.update({"source_key": source_key, "batch_id": bid, "files": sorted(files)})
+    for field in ("missing_ids", "unexpected_ids", "extra_copies"):
+        result[f"{field}_count"] = len(result[field])
+        result[field] = result[field][:MAX_LISTED_IDS]
+    return result
