@@ -7,8 +7,12 @@ reporting teams depended on every event arriving exactly once, in the right day,
 late. This repo rebuilds those patterns from scratch with synthetic data so the code can be public. Nothing here
 comes from Amazon systems.
 
-**Live run:** deployed with Terraform, exercised with every failure scenario, then torn down.
-Results are in [`docs/evidence.md`](docs/evidence.md): 38,541 events received, 0 lost.
+**Start here: [see the failed batch and replay result](docs/evidence.md#3-a-batch-that-fails-every-retry-then-recovers).**
+The checker flagged one unprocessed input. After replay through the normal ingest path, the unprocessed list was empty
+and the dead-letter queue depth was zero. [Athena counted 36,919 rows in both outputs](docs/evidence.md#destination-check-and-athena):
+the compacted table and the deduplicated view. Matching counts do not prove that every event matched by ID.
+
+This was a synthetic AWS demo on November 24, 2026, not Amazon production evidence. The demo stack was removed after the run.
 
 ## What it handles
 
@@ -21,7 +25,7 @@ Results are in [`docs/evidence.md`](docs/evidence.md): 38,541 events received, 0
 | A broken feed | The quality gate quarantines the whole file if more than 5% of lines fail; curated data is untouched | `test_broken_feed_is_quarantined_whole`, scenario 2 |
 | A batch that fails every retry | After 3 attempts SQS moves it to a dead-letter queue; a CloudWatch alarm watches the queue; `replay` snapshot-copies it back through the normal path | `test_failed_batch_is_recovered_through_the_normal_path`, scenario 3 |
 | Reruns and backfills | One Parquet file per (day, batch), so rerunning a batch overwrites exactly what it wrote before | `test_rerunning_a_batch_changes_nothing`, scenario 4 (totals identical) |
-| Proving nothing was lost | Every batch writes a manifest; `check` confirms every raw file has one and every manifest balances | `test_destination_check_flags_unprocessed_objects`, `lost_events: 0` |
+| Checking batch coverage | `check` matches raw files to manifests and checks that the recorded counts balance; it does not validate individual Parquet records | `test_destination_check_flags_unprocessed_objects`, [archived check](docs/evidence.md#destination-check-and-athena) |
 | Many small files | A Glue (PySpark) job compacts each day into large files and removes cross-batch duplicates | scenario 5: 10 files to 2, row counts match |
 
 ## How it works
@@ -39,7 +43,7 @@ flowchart LR
   I -->|bad lines, bad batches| X[(S3 quarantine)]
   I -->|manifest| C
   SF[Step Functions backfill] --> I
-  SF --> CK[Lambda check<br/>nothing lost?] --> G[Glue PySpark<br/>compaction]
+  SF --> CK[Lambda check<br/>manifest coverage] --> G[Glue PySpark<br/>compaction]
   G --> C
   C --> GL[Glue Data Catalog] --> AT[Athena]
 ```
@@ -47,10 +51,10 @@ flowchart LR
 - **Ingest** (`src/pipeline/handlers.py`, `transform.py`, `quality.py`): S3 notifies SQS, SQS triggers Lambda one file
   at a time. The parsing and cleaning rules are plain Python with no AWS calls, so every rule has a unit test.
 - **Recovery:** `replay` copies the failed raw file to `replay/` first and deletes the DLQ message second, so a crash in
-  the middle loses nothing. The copy keeps a pointer to the original key, so it writes the same outputs the original
-  would have.
+  the middle can leave the message available for retry. The copy keeps a pointer to the original key, so replay writes
+  to the same output keys.
 - **Backfill** (Step Functions): lists raw files for a date range, reprocesses them 4 at a time, runs the destination
-  check, and only compacts if nothing was lost.
+  check, and only compacts if the manifest check passes.
 - **Compaction** (`src/glue/compact.py`): Glue 5.0 / Spark. Uses dynamic partition overwrite, so rerunning it for the
   same days gives the same result.
 - **Catalog and query:** Glue tables use partition projection, so there is no crawler to wait on and late data is
