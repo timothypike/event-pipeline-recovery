@@ -92,6 +92,42 @@ def test_failed_batch_is_recovered_through_the_normal_path(aws):
     assert report["ok"] and report["lost_events"] == 0 and report["unprocessed"] == []
 
 
+def _dlq_depth(sqs):
+    attrs = sqs.get_queue_attributes(QueueUrl=handlers.DLQ_URL, AttributeNames=[
+        "ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"])["Attributes"]
+    return int(attrs["ApproximateNumberOfMessages"]) + int(attrs["ApproximateNumberOfMessagesNotVisible"])
+
+
+def test_replay_keeps_the_dlq_message_when_the_source_is_missing(aws):
+    s3, sqs = aws
+    gone = "raw/arrival_date=2026-11-02/deleted.jsonl"  # never written: the source is missing
+    sqs.send_message(QueueUrl=handlers.DLQ_URL, MessageBody=sqs_event(gone)["Records"][0]["body"])
+    out = handlers.replay({}, s3=s3, sqs=sqs)
+    assert out == {"replayed": [], "missing_source": [gone]}
+    assert _dlq_depth(sqs) == 1  # the failure stays on record
+    assert not storage.list_keys(s3, "raw", "replay/")
+
+
+def test_replay_keeps_a_mixed_message_until_every_source_is_restored(aws):
+    s3, sqs = aws
+    here = put_raw(s3, "here", generator.generate(START, 5, seed=4))
+    gone = "raw/arrival_date=2026-11-02/deleted.jsonl"
+    body = json.dumps({"Records": [{"s3": {"object": {"key": k}}} for k in (here, gone)]})
+    sqs.send_message(QueueUrl=handlers.DLQ_URL, MessageBody=body)
+    out = handlers.replay({}, s3=s3, sqs=sqs)
+    assert out == {"replayed": [here], "missing_source": [gone]}
+    assert _dlq_depth(sqs) == 1
+
+
+def test_replay_stops_when_a_kept_message_comes_back_in_the_same_run(aws):
+    s3, sqs = aws
+    sqs.set_queue_attributes(QueueUrl=handlers.DLQ_URL, Attributes={"VisibilityTimeout": "0"})
+    gone = "raw/arrival_date=2026-11-02/deleted.jsonl"
+    sqs.send_message(QueueUrl=handlers.DLQ_URL, MessageBody=sqs_event(gone)["Records"][0]["body"])
+    out = handlers.replay({}, s3=s3, sqs=sqs)  # must return, not loop on the same message
+    assert out["missing_source"] == [gone] and _dlq_depth(sqs) == 1
+
+
 def test_replay_of_same_batch_twice_writes_same_files(aws):
     s3, sqs = aws
     key = put_raw(s3, "b2", generator.generate(START, 10, seed=9))

@@ -93,20 +93,26 @@ def process_object(s3, key: str) -> dict:
 
 # ---------------------------------------------------------------- replay
 def replay(event, context=None, s3=None, sqs=None):
-    """Snapshot-copy recovery. Copy first, delete the DLQ message second, so a crash mid-way loses nothing."""
+    """Snapshot-copy recovery. Copy first, delete the DLQ message second, so a crash mid-way loses nothing.
+    A message whose source object is missing is not deleted: it stays in the DLQ until someone resolves it."""
     s3, sqs = s3 or _s3(), sqs or _sqs()
-    replayed, missing = [], []
+    replayed, missing, seen = [], [], set()
     while True:
         resp = sqs.receive_message(QueueUrl=DLQ_URL, MaxNumberOfMessages=10, WaitTimeSeconds=1)
-        msgs = resp.get("Messages", [])
+        msgs = [m for m in resp.get("Messages", []) if m["MessageId"] not in seen]
         if not msgs:
-            break
+            break  # empty queue, or only messages this run already kept back
         for m in msgs:
+            seen.add(m["MessageId"])
+            kept_back = False
             for key in _keys_from_sqs({"Records": [{"body": m["Body"]}]}):
                 try:
                     head = s3.head_object(Bucket=RAW, Key=key)
                 except ClientError:
+                    # Source is gone: nothing was restored, so leave the message in the DLQ as the record of
+                    # the failure. It becomes visible again after the visibility timeout.
                     missing.append(key)
+                    kept_back = True
                     continue
                 source_key = head.get("Metadata", {}).get("source-key", key)
                 body = s3.get_object(Bucket=RAW, Key=key)["Body"].read().decode()
@@ -114,7 +120,8 @@ def replay(event, context=None, s3=None, sqs=None):
                 s3.put_object(Bucket=RAW, Key=f"replay/{storage.batch_id(source_key)}.jsonl",
                               Body=clean.encode(), Metadata={"source-key": source_key})
                 replayed.append(source_key)
-            sqs.delete_message(QueueUrl=DLQ_URL, ReceiptHandle=m["ReceiptHandle"])
+            if not kept_back:
+                sqs.delete_message(QueueUrl=DLQ_URL, ReceiptHandle=m["ReceiptHandle"])
     return {"replayed": replayed, "missing_source": missing}
 
 
